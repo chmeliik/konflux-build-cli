@@ -133,7 +133,7 @@ spec:
                 git_revision=$(printf '%s' "$GIT_REVISION_B64" | base64 -d)
 
                 # install the tools needed for running the tests
-                sudo dnf install git golang httpd-tools -y
+                sudo dnf install git golang httpd-tools rpm-build -y
 
                 # Clone the repo
                 mkdir -p ~/source
