@@ -635,6 +635,12 @@ type Build struct {
 	hostRHSMcaCerts   string
 
 	storageClient capoStorageClient.Client
+
+	// The name of the working container created from the built image,
+	// and the path to its mounted filesystem.
+	// Only the container needs cleaning up, removing the container removes the mountpoint.
+	builtImageContainer  string
+	builtImageMountPoint string
 }
 
 func NewBuild(cmd *cobra.Command, extraArgs []string) (*Build, error) {
@@ -689,6 +695,11 @@ func (c *Build) cleanup() {
 	}
 	if c.registeredWithRHSM {
 		c.CliWrappers.SubscriptionManager.Unregister()
+	}
+	if c.builtImageContainer != "" {
+		if err := c.CliWrappers.BuildahCli.Rm(c.builtImageContainer); err != nil {
+			l.Logger.Warnf("Failed to clean up container %q: %s", c.builtImageContainer, err)
+		}
 	}
 }
 
@@ -786,6 +797,26 @@ func (c *Build) copyToTempWorkdir(filePath string) (copyPath string, err error) 
 
 	err = outfile.Close()
 	return outfile.Name(), err
+}
+
+func (c *Build) mountBuiltImage() (string, error) {
+	if c.builtImageContainer == "" {
+		container, err := c.CliWrappers.BuildahCli.From(c.Params.OutputRef)
+		if err != nil {
+			return "", fmt.Errorf("buildah from: %w", err)
+		}
+		c.builtImageContainer = container
+	}
+
+	if c.builtImageMountPoint == "" {
+		mountPoint, err := c.CliWrappers.BuildahCli.Mount(c.builtImageContainer)
+		if err != nil {
+			return "", fmt.Errorf("buildah mount: %w", err)
+		}
+		c.builtImageMountPoint = mountPoint
+	}
+
+	return c.builtImageMountPoint, nil
 }
 
 // Run re-execs the command inside a user namespace if not already in one,
@@ -2885,19 +2916,9 @@ func (c *Build) runSyftScans() (err error) {
 			return fmt.Errorf("getting absolute syft-image-output path: %w", err)
 		}
 
-		l.Logger.Info("Mounting built image filesystem for syft scan...")
-		container, err := c.CliWrappers.BuildahCli.From(c.Params.OutputRef)
+		mountPoint, err := c.mountBuiltImage()
 		if err != nil {
-			return fmt.Errorf("buildah from: %w", err)
-		}
-		defer func() {
-			if rmErr := c.CliWrappers.BuildahCli.Rm(container); rmErr != nil {
-				l.Logger.Warnf("Failed to clean up working container %q after syft scan: %s", container, rmErr)
-			}
-		}()
-		mountPoint, err := c.CliWrappers.BuildahCli.Mount(container)
-		if err != nil {
-			return fmt.Errorf("buildah mount: %w", err)
+			return fmt.Errorf("mounting built image for syft scan: %w", err)
 		}
 
 		l.Logger.Info("Running syft scan on built image filesystem...")
