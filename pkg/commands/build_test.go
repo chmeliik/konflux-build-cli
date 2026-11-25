@@ -2354,6 +2354,29 @@ func Test_Build_Run(t *testing.T) {
 		g.Expect(c.tempWorkdir).ToNot(BeAnExistingFile(), "tempWorkdir should have been deleted")
 	})
 
+	t.Run("should clean up mounted output image on exit", func(t *testing.T) {
+		beforeEach()
+		rmCalled := false
+
+		c.CliWrappers.BuildahCli = &mockBuildahCli{
+			FromFunc: func(image string) (string, error) {
+				return "output-image-working-container", nil
+			},
+			MountFunc: func(container string) (string, error) {
+				return "/var/lib/containers/storage/overlay/deadbeef/merged", nil
+			},
+			RmFunc: func(container string) error {
+				rmCalled = true
+				g.Expect(container).To(Equal("output-image-working-container"))
+				return nil
+			},
+		}
+		c.mountBuiltImage()
+		c.run()
+
+		g.Expect(rmCalled).To(BeTrue())
+	})
+
 	t.Run("should error if build fails", func(t *testing.T) {
 		beforeEach()
 
@@ -5169,7 +5192,6 @@ func Test_Build_runSyftScans(t *testing.T) {
 	t.Run("should scan image only", func(t *testing.T) {
 		g := NewWithT(t)
 		var capturedArgs *cliwrappers.SyftScanArgs
-		rmCalled := false
 
 		c := &Build{
 			Params: &BuildParams{
@@ -5188,11 +5210,6 @@ func Test_Build_runSyftScans(t *testing.T) {
 						g.Expect(container).To(Equal("working-container"))
 						return "/var/lib/containers/mount123", nil
 					},
-					RmFunc: func(container string) error {
-						g.Expect(container).To(Equal("working-container"))
-						rmCalled = true
-						return nil
-					},
 				},
 				SyftCli: &mockSyftCli{
 					ScanFunc: func(args *cliwrappers.SyftScanArgs) (string, error) {
@@ -5208,7 +5225,6 @@ func Test_Build_runSyftScans(t *testing.T) {
 		g.Expect(capturedArgs.Format).To(Equal("cyclonedx-json@1.5"))
 		g.Expect(capturedArgs.OutputFile).To(Equal("/tmp/sbom-image.json"))
 		g.Expect(capturedArgs.OverrideDefaultCatalogers).To(Equal("image"))
-		g.Expect(rmCalled).To(BeTrue())
 	})
 
 	t.Run("should scan both source and image", func(t *testing.T) {
@@ -5227,7 +5243,6 @@ func Test_Build_runSyftScans(t *testing.T) {
 				BuildahCli: &mockBuildahCli{
 					FromFunc:  func(image string) (string, error) { return "ctr", nil },
 					MountFunc: func(container string) (string, error) { return "/mnt", nil },
-					RmFunc:    func(container string) error { return nil },
 				},
 				SyftCli: &mockSyftCli{
 					ScanFunc: func(args *cliwrappers.SyftScanArgs) (string, error) {
@@ -5334,7 +5349,6 @@ func Test_Build_runSyftScans(t *testing.T) {
 
 	t.Run("should propagate buildah mount error", func(t *testing.T) {
 		g := NewWithT(t)
-		rmCalled := false
 
 		c := &Build{
 			Params: &BuildParams{
@@ -5349,10 +5363,6 @@ func Test_Build_runSyftScans(t *testing.T) {
 					MountFunc: func(container string) (string, error) {
 						return "", errors.New("mount failed")
 					},
-					RmFunc: func(container string) error {
-						rmCalled = true
-						return nil
-					},
 				},
 				SyftCli: &mockSyftCli{},
 			},
@@ -5361,39 +5371,73 @@ func Test_Build_runSyftScans(t *testing.T) {
 		err := c.runSyftScans()
 		g.Expect(err).To(HaveOccurred())
 		g.Expect(err.Error()).To(ContainSubstring("buildah mount"))
-		g.Expect(rmCalled).To(BeTrue(), "buildah rm should be called even on mount failure")
 	})
+}
 
-	t.Run("should call buildah rm even on scan failure", func(t *testing.T) {
-		g := NewWithT(t)
-		rmCalled := false
-
-		c := &Build{
+func Test_Build_mountBuiltImage(t *testing.T) {
+	setupBuild := func(buildahCLI mockBuildahCli) *Build {
+		return &Build{
 			Params: &BuildParams{
-				Context:         t.TempDir(),
-				OutputRef:       "localhost/test:latest",
-				SyftImageOutput: "/tmp/sbom-image.json",
-				SBOMFormat:      "spdx",
+				OutputRef: "localhost/test:latest",
 			},
 			CliWrappers: BuildCliWrappers{
-				BuildahCli: &mockBuildahCli{
-					FromFunc:  func(image string) (string, error) { return "ctr", nil },
-					MountFunc: func(container string) (string, error) { return "/mnt", nil },
-					RmFunc: func(container string) error {
-						rmCalled = true
-						return nil
-					},
-				},
-				SyftCli: &mockSyftCli{
-					ScanFunc: func(args *cliwrappers.SyftScanArgs) (string, error) {
-						return "", errors.New("scan failed")
-					},
-				},
+				BuildahCli: &buildahCLI,
 			},
 		}
+	}
 
-		err := c.runSyftScans()
+	t.Run("mountBuiltImage should be idempotent", func(t *testing.T) {
+		g := NewWithT(t)
+
+		fromCalled := 0
+		mountCalled := 0
+		mountPoint := "/var/lib/containers/storage/overlay/deadbeef/merged"
+
+		c := setupBuild(mockBuildahCli{
+			FromFunc: func(image string) (string, error) {
+				fromCalled++
+				return "output-image-working-container", nil
+			},
+			MountFunc: func(container string) (string, error) {
+				mountCalled++
+				return mountPoint, nil
+			},
+		})
+
+		g.Expect(c.mountBuiltImage()).To(Equal(mountPoint))
+		g.Expect(c.mountBuiltImage()).To(Equal(mountPoint))
+		g.Expect(fromCalled).To(Equal(1))
+		g.Expect(mountCalled).To(Equal(1))
+	})
+
+	t.Run("mountBuiltImage shouldn't create new container if called again after mount error", func(t *testing.T) {
+		g := NewWithT(t)
+
+		fromCalled := 0
+		mountCalled := 0
+		mountPoint := "/var/lib/containers/storage/overlay/deadbeef/merged"
+
+		c := setupBuild(mockBuildahCli{
+			FromFunc: func(image string) (string, error) {
+				fromCalled++
+				return "output-image-working-container", nil
+			},
+			MountFunc: func(container string) (string, error) {
+				mountCalled++
+				if mountCalled == 1 {
+					return "", errors.New("failed to mount image")
+				} else {
+					return mountPoint, nil
+				}
+			},
+		})
+
+		_, err := c.mountBuiltImage()
 		g.Expect(err).To(HaveOccurred())
-		g.Expect(rmCalled).To(BeTrue(), "buildah rm should be called even on scan failure")
+
+		g.Expect(c.mountBuiltImage()).To(Equal(mountPoint))
+
+		g.Expect(fromCalled).To(Equal(1))
+		g.Expect(mountCalled).To(Equal(2))
 	})
 }
