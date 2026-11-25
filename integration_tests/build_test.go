@@ -27,6 +27,7 @@ import (
 	. "github.com/konflux-ci/konflux-build-cli/integration_tests/framework"
 
 	"github.com/konflux-ci/konflux-build-cli/pkg/commands"
+	"github.com/konflux-ci/konflux-build-cli/pkg/common/rpm_signature"
 	"github.com/konflux-ci/konflux-build-cli/testutil"
 
 	capoProbe "github.com/konflux-ci/capo/pkg/probe"
@@ -99,6 +100,7 @@ type BuildParams struct {
 	SyftImageOutput            string
 	SyftSelectCatalogers       string
 	SBOMFormat                 string
+	RPMSignaturesOutput        string
 	BuilderMetadataOutput      string
 	AdditionalTags             []string
 	ExtraArgs                  []string
@@ -448,6 +450,9 @@ func runBuildWithOutput(container *TestRunnerContainer, buildParams BuildParams)
 	}
 	if buildParams.SBOMFormat != "" {
 		args = append(args, "--sbom-format", buildParams.SBOMFormat)
+	}
+	if buildParams.RPMSignaturesOutput != "" {
+		args = append(args, "--rpm-signatures-output", buildParams.RPMSignaturesOutput)
 	}
 	if buildParams.BuilderMetadataOutput != "" {
 		args = append(args, "--builder-metadata-output", buildParams.BuilderMetadataOutput)
@@ -933,6 +938,36 @@ func readCycloneDX(path string) cyclonedxDoc {
 
 func digest(bytes []byte) string {
 	return fmt.Sprintf("sha256:%x", sha256.Sum256(bytes))
+}
+
+func parseRPMSignaturesJson(rpmSignaturesPath string) rpm_signature.RpmSignatures {
+	var rpmSignatures rpm_signature.RpmSignatures
+	content, err := os.ReadFile(rpmSignaturesPath)
+	Expect(err).ToNot(HaveOccurred())
+	Expect(json.Unmarshal(content, &rpmSignatures)).To(Succeed())
+	return rpmSignatures
+}
+
+// Make basic assertions about the content of the rpm-signatures.json file:
+// - every package has at least one signature entry (but that entry can be {KeyID: "unsigned"})
+// - no duplicate signatures
+func expectValidRpmSignaturesStructure(rpmSignatures rpm_signature.RpmSignatures) {
+	for _, pkg := range rpmSignatures.Packages {
+		Expect(pkg.Signatures).ToNot(BeEmpty())
+
+		seen := make(map[rpm_signature.Signature]struct{})
+
+		for _, sig := range pkg.Signatures {
+			_, exists := seen[sig]
+			Expect(exists).To(BeFalse(), fmt.Sprintf("duplicate signature on pkg %s: %#v", pkg.NEVRA, sig))
+			seen[sig] = struct{}{}
+
+			Expect(sig.KeyID).To(MatchRegexp("^[a-f0-9]{16}|unsigned$"))
+			if sig.KeyID == "unsigned" {
+				Expect(sig.Scheme).To(BeEmpty())
+			}
+		}
+	}
 }
 
 func TestBuild(t *testing.T) {
@@ -5291,6 +5326,444 @@ COPY --from=builder $SRC/app /opt/app
 			Expect(metadata.Packages[0].OriginType).To(Equal("intermediate"))
 			Expect(metadata.Packages[0].StageAlias).To(Equal("builder"))
 
+		})
+	})
+
+	t.Run("RpmSignatures", func(t *testing.T) {
+		SetupGomega(t)
+
+		// Setup: prepare the RPM builder
+
+		rpmBuildDir := t.TempDir()
+		Expect(os.Mkdir(filepath.Join(rpmBuildDir, "SPECS"), 0755)).To(Succeed())
+
+		rpmBuilder, err := NewRpmBuilderContainer(rpmBuildDir)
+		Expect(err).ToNot(HaveOccurred())
+		t.Cleanup(func() { rpmBuilder.Delete() })
+
+		var keyStore []SqKey
+		// Lazy generator of signing keys
+		getSigningKey := func(rfc RFCProfile, algo SigningAlgorithm) SqKey {
+			for _, key := range keyStore {
+				if key.RFCProfile == rfc && key.SigningAlgorithm == algo {
+					return key
+				}
+			}
+			userID := fmt.Sprintf("%s-%s", rfc, algo)
+			key, err := rpmBuilder.GenerateSigningKey(userID, rfc, algo)
+			Expect(err).ToNot(HaveOccurred())
+			keyStore = append(keyStore, key)
+			return key
+		}
+
+		buildRpm := func(name string, format int, signCallback ...func(rpmPath string)) string {
+			specFile := `
+Name: ` + name + `
+Version: 1.0
+Release: 1
+Summary: Signing test
+License: MIT
+BuildArch: noarch
+%description
+Signing test
+%files
+`
+			specFilePath := filepath.Join(rpmBuildDir, "SPECS", name+".spec")
+			Expect(os.WriteFile(specFilePath, []byte(specFile), 0644)).To(Succeed())
+
+			args := RpmBuildArgs{SpecfilePath: specFilePath, RPMFormat: format}
+			rpmPath, err := rpmBuilder.BuildRpm(args)
+			Expect(err).ToNot(HaveOccurred())
+
+			for _, signFn := range signCallback {
+				signFn(rpmPath)
+			}
+
+			return rpmPath
+		}
+
+		signRpm := func(path string, keyID string, sigVersions ...int) {
+			args := RpmSignArgs{KeyID: keyID}
+			for _, v := range sigVersions {
+				switch v {
+				// Modern RPM tooling no longer allows the creation of v3 RPMs or signatures
+				// case 3:
+				// 	args.RPMV3 = true
+				case 4:
+					args.RPMV4 = true
+				case 6:
+					args.RPMV6 = true
+				default:
+					panic("invalid sigVersion")
+				}
+			}
+			Expect(rpmBuilder.SignRpm(path, args)).To(Succeed())
+		}
+
+		runTest := func(t *testing.T, importKeys []SqKey, installRPMs []string) rpm_signature.RpmSignatures {
+			contextDir := setupTestContext(t)
+
+			// Write signing pubkeys to context dir
+			keysDir := filepath.Join(contextDir, "pubkeys")
+			Expect(os.Mkdir(keysDir, 0755)).To(Succeed())
+			for _, key := range importKeys {
+				pubKeyPath := filepath.Join(keysDir, key.UserID+".pub")
+				pubKeyContent, err := rpmBuilder.ExportSigningKey(key.PrimaryKeyID)
+				Expect(err).ToNot(HaveOccurred())
+				Expect(os.WriteFile(pubKeyPath, []byte(pubKeyContent), 0644)).To(Succeed())
+			}
+
+			// Copy built RPMs to context dir
+			rpmsDir := filepath.Join(contextDir, "rpms")
+			Expect(os.Mkdir(rpmsDir, 0755)).To(Succeed())
+			for _, rpmPath := range installRPMs {
+				rpmDest := filepath.Join(rpmsDir, filepath.Base(rpmPath))
+				rpmContent, err := os.ReadFile(rpmPath)
+				Expect(err).ToNot(HaveOccurred())
+				Expect(os.WriteFile(rpmDest, rpmContent, 0644)).To(Succeed())
+			}
+
+			writeContainerfile(contextDir, `
+# Need a base image that comes with 'rpmkeys' installed, ubi-micro doesn't
+FROM registry.access.redhat.com/ubi10/ubi-minimal:10.1@sha256:5af8e51abe2a81b4247f05219284a627d37fb9ccf1055b90528a246fac11bc4d
+
+COPY pubkeys/ /tmp/pubkeys/
+COPY rpms/ /tmp/rpms/
+
+RUN if [[ -n "$(ls /tmp/pubkeys)" ]]; then \
+      rpmkeys --import /tmp/pubkeys/*.pub; \
+    fi
+
+# --nodigest: the 'signed-with-everything' RPMs otherwise fail with "does not verify: no digest"
+RUN rpm -i --nodigest /tmp/rpms/*.rpm
+`)
+
+			outputRef := "localhost/test-rpm-signatures:" + GenerateUniqueTag(t)
+
+			buildParams := BuildParams{
+				Context:             contextDir,
+				OutputRef:           outputRef,
+				RPMSignaturesOutput: "/workspace/rpm-signatures.json",
+			}
+
+			container := setupBuildContainerWithCleanup(t, buildParams, nil)
+
+			Expect(runBuild(container, buildParams)).To(Succeed())
+
+			rpmSignatures := parseRPMSignaturesJson(filepath.Join(contextDir, "rpm-signatures.json"))
+			expectValidRpmSignaturesStructure(rpmSignatures)
+
+			return rpmSignatures
+		}
+
+		getPkg := func(rpmSignatures rpm_signature.RpmSignatures, name string) rpm_signature.Package {
+			for _, pkg := range rpmSignatures.Packages {
+				if strings.HasPrefix(pkg.NEVRA, name) {
+					return pkg
+				}
+			}
+			Expect(false).To(BeTrue(), fmt.Sprintf("Couldn't find package with name = %s", name))
+			return rpm_signature.Package{}
+		}
+
+		t.Run("Unsigned RPMs", func(t *testing.T) {
+			SetupGomega(t)
+
+			rpms := []string{
+				buildRpm("rpmv4-unsigned", 4),
+				buildRpm("rpmv6-unsigned", 6),
+			}
+			sigs := runTest(t, nil, rpms)
+
+			Expect(getPkg(sigs, "rpmv4-unsigned")).To(Equal(rpm_signature.Package{
+				NEVRA:      "rpmv4-unsigned-1.0-1.noarch",
+				Signatures: []rpm_signature.Signature{{KeyID: "unsigned"}},
+			}))
+			Expect(getPkg(sigs, "rpmv6-unsigned")).To(Equal(rpm_signature.Package{
+				NEVRA:      "rpmv6-unsigned-1.0-1.noarch",
+				Signatures: []rpm_signature.Signature{{KeyID: "unsigned"}},
+			}))
+		})
+
+		t.Run("V4 signatures on V4 RPMs", func(t *testing.T) {
+			SetupGomega(t)
+
+			v4_RSA := getSigningKey(RFC4880, RSA4k)
+			v4_NIST := getSigningKey(RFC4880, NISTp256)
+			// v6_ED := getSigningKey(RFC9580, ED25519) // Can't use PGP v6 with a v4 signature
+
+			rpms := []string{
+				buildRpm("rpmv4-sigv4-v4RSA", 4,
+					func(p string) { signRpm(p, v4_RSA.PrimaryKeyID) },
+				),
+				buildRpm("rpmv4-sigv4-v4NIST", 4,
+					func(p string) { signRpm(p, v4_NIST.PrimaryKeyID) },
+				),
+			}
+			sigs := runTest(t, []SqKey{v4_RSA, v4_NIST}, rpms)
+
+			Expect(getPkg(sigs, "rpmv4-sigv4-v4RSA")).To(Equal(rpm_signature.Package{
+				NEVRA:      "rpmv4-sigv4-v4RSA-1.0-1.noarch",
+				Signatures: []rpm_signature.Signature{{KeyID: v4_RSA.SigningKeyID, Scheme: "RSA/SHA512"}},
+			}))
+			Expect(getPkg(sigs, "rpmv4-sigv4-v4NIST")).To(Equal(rpm_signature.Package{
+				NEVRA:      "rpmv4-sigv4-v4NIST-1.0-1.noarch",
+				Signatures: []rpm_signature.Signature{{KeyID: v4_NIST.SigningKeyID, Scheme: "ECDSA/SHA512"}},
+			}))
+		})
+
+		t.Run("V4 signature on V6 RPM", func(t *testing.T) {
+			SetupGomega(t)
+
+			v4_RSA := getSigningKey(RFC4880, RSA4k)
+
+			// Note: this case doesn't have a lot of value, sigs on a V6 RPM are always stored as V6.
+			// The V4 sig is stored *in addition* to the V6 one, and RPM prioritizes the V6 sig.
+			// The test would mainly be relevant if the 'rpm' CLI in the konflux-build-cli image
+			// did not support V6 signatures, in which case it would verify the V4 fallback.
+			rpm := buildRpm("rpmv6-sigv4-v4RSA", 6,
+				func(p string) { signRpm(p, v4_RSA.PrimaryKeyID, 4) })
+
+			sigs := runTest(t, []SqKey{v4_RSA}, []string{rpm})
+
+			Expect(getPkg(sigs, "rpmv6-sigv4-v4RSA")).To(Equal(rpm_signature.Package{
+				NEVRA:      "rpmv6-sigv4-v4RSA-1.0-1.noarch",
+				Signatures: []rpm_signature.Signature{{KeyID: v4_RSA.SigningKeyID, Scheme: "RSA/SHA512"}},
+			}))
+		})
+
+		t.Run("V6 signatures on V4 RPMs", func(t *testing.T) {
+			SetupGomega(t)
+
+			v4_RSA := getSigningKey(RFC4880, RSA4k)
+			v6_ED := getSigningKey(RFC9580, ED25519)
+			v6_PQC := getSigningKey(RFC9580, MLDSA65_ED25519)
+
+			rpms := []string{
+				buildRpm("rpmv4-sigv6-v4RSA", 4,
+					func(p string) { signRpm(p, v4_RSA.PrimaryKeyID, 6) },
+				),
+				buildRpm("rpmv4-sigv6-v6ED", 4,
+					func(p string) { signRpm(p, v6_ED.PrimaryKeyID, 6) },
+				),
+				buildRpm("rpmv4-multi-v4RSA-v6PQC", 4,
+					func(p string) {
+						signRpm(p, v4_RSA.PrimaryKeyID, 6)
+						signRpm(p, v6_PQC.PrimaryKeyID, 6)
+					},
+				),
+				buildRpm("rpmv4-failed-multi", 4,
+					func(p string) {
+						// Without requesting --rpmv6, the first signature is only stored in v4 format.
+						// The second one is stored in v6 format, which takes priority.
+						// As far as tooling is concerned, this RPM only has the one v6 signature.
+						signRpm(p, v4_RSA.PrimaryKeyID)
+						signRpm(p, v6_PQC.PrimaryKeyID, 6)
+					},
+				),
+			}
+
+			sigs := runTest(t, []SqKey{v4_RSA, v6_ED, v6_PQC}, rpms)
+
+			Expect(getPkg(sigs, "rpmv4-sigv6-v4RSA")).To(Equal(rpm_signature.Package{
+				NEVRA:      "rpmv4-sigv6-v4RSA-1.0-1.noarch",
+				Signatures: []rpm_signature.Signature{{KeyID: v4_RSA.SigningKeyID, Scheme: "RSA/SHA512"}},
+			}))
+			Expect(getPkg(sigs, "rpmv4-sigv6-v6ED")).To(Equal(rpm_signature.Package{
+				NEVRA:      "rpmv4-sigv6-v6ED-1.0-1.noarch",
+				Signatures: []rpm_signature.Signature{{KeyID: v6_ED.SigningKeyID, Scheme: "Ed25519/SHA512"}},
+			}))
+			Expect(getPkg(sigs, "rpmv4-multi-v4RSA-v6PQC")).To(Equal(rpm_signature.Package{
+				NEVRA: "rpmv4-multi-v4RSA-v6PQC-1.0-1.noarch",
+				Signatures: []rpm_signature.Signature{
+					{KeyID: v4_RSA.SigningKeyID, Scheme: "RSA/SHA512"},
+					{KeyID: v6_PQC.SigningKeyID, Scheme: "ML-DSA-65+Ed25519/SHA512"},
+				},
+			}))
+			Expect(getPkg(sigs, "rpmv4-failed-multi")).To(Equal(rpm_signature.Package{
+				NEVRA: "rpmv4-failed-multi-1.0-1.noarch",
+				Signatures: []rpm_signature.Signature{
+					{KeyID: v6_PQC.SigningKeyID, Scheme: "ML-DSA-65+Ed25519/SHA512"},
+				},
+			}))
+		})
+
+		t.Run("V6 signatures on V6 RPMs", func(t *testing.T) {
+			SetupGomega(t)
+
+			v4_RSA := getSigningKey(RFC4880, RSA4k)
+			v6_ED := getSigningKey(RFC9580, ED25519)
+			v6_PQC := getSigningKey(RFC9580, MLDSA65_ED25519)
+
+			rpms := []string{
+				buildRpm("rpmv6-sigv6-v4RSA", 6,
+					func(p string) { signRpm(p, v4_RSA.PrimaryKeyID) },
+				),
+				buildRpm("rpmv6-sigv6-v6ED", 6,
+					func(p string) { signRpm(p, v6_ED.PrimaryKeyID) },
+				),
+				buildRpm("rpmv6-multi-v4RSA-v6PQC", 6,
+					func(p string) {
+						// Whether we request --rpmv4 here or not, both signatures will also be stored as V6
+						// and we will find both of them. But a real RPM that tries to be backwards compatible
+						// would likely store the PGP V4 key as sig V4 as well, so we match it for realism.
+						signRpm(p, v4_RSA.PrimaryKeyID, 4)
+						signRpm(p, v6_PQC.PrimaryKeyID)
+					},
+				),
+				// rpmv6-failed-multi - not possible, signatures are always stored as v6 first
+				//                      => always respected by our version of the RPM tooling
+			}
+
+			sigs := runTest(t, []SqKey{v4_RSA, v6_ED, v6_PQC}, rpms)
+
+			Expect(getPkg(sigs, "rpmv6-sigv6-v4RSA")).To(Equal(rpm_signature.Package{
+				NEVRA:      "rpmv6-sigv6-v4RSA-1.0-1.noarch",
+				Signatures: []rpm_signature.Signature{{KeyID: v4_RSA.SigningKeyID, Scheme: "RSA/SHA512"}},
+			}))
+			Expect(getPkg(sigs, "rpmv6-sigv6-v6ED")).To(Equal(rpm_signature.Package{
+				NEVRA:      "rpmv6-sigv6-v6ED-1.0-1.noarch",
+				Signatures: []rpm_signature.Signature{{KeyID: v6_ED.SigningKeyID, Scheme: "Ed25519/SHA512"}},
+			}))
+			Expect(getPkg(sigs, "rpmv6-multi-v4RSA-v6PQC")).To(Equal(rpm_signature.Package{
+				NEVRA: "rpmv6-multi-v4RSA-v6PQC-1.0-1.noarch",
+				Signatures: []rpm_signature.Signature{
+					{KeyID: v4_RSA.SigningKeyID, Scheme: "RSA/SHA512"},
+					{KeyID: v6_PQC.SigningKeyID, Scheme: "ML-DSA-65+Ed25519/SHA512"},
+				},
+			}))
+		})
+
+		t.Run("RPMs signed with every possible key", func(t *testing.T) {
+			SetupGomega(t)
+
+			keys := []SqKey{
+				// Every possible v4 key
+				getSigningKey(RFC4880, RSA2k),
+				getSigningKey(RFC4880, RSA3k),
+				getSigningKey(RFC4880, RSA4k),
+				getSigningKey(RFC4880, ED25519),
+				getSigningKey(RFC4880, ED448),
+				getSigningKey(RFC4880, NISTp256),
+				getSigningKey(RFC4880, NISTp384),
+				getSigningKey(RFC4880, NISTp521),
+				// Every possible v6 key...
+				getSigningKey(RFC9580, RSA2k),
+				getSigningKey(RFC9580, RSA3k),
+				getSigningKey(RFC9580, RSA4k),
+				getSigningKey(RFC9580, ED25519),
+				getSigningKey(RFC9580, ED448),
+				getSigningKey(RFC9580, NISTp256),
+				getSigningKey(RFC9580, NISTp384),
+				getSigningKey(RFC9580, NISTp521),
+				// ...which is the v4 keys + the PQC algorithms
+				getSigningKey(RFC9580, MLDSA65_ED25519),
+				getSigningKey(RFC9580, MLDSA87_ED448),
+			}
+
+			rpms := []string{
+				buildRpm("rpmv4-signed-with-everything", 4,
+					func(p string) {
+						for _, key := range keys {
+							signRpm(p, key.PrimaryKeyID, 6)
+						}
+					},
+				),
+				buildRpm("rpmv6-signed-with-everything", 6,
+					func(p string) {
+						for _, key := range keys {
+							signRpm(p, key.PrimaryKeyID)
+						}
+					},
+				),
+			}
+
+			sigs := runTest(t, keys, rpms)
+
+			// Both RPMs should have the same set of signatures,
+			// and they should be in the same order in which the keys were used
+			// (i.e. the same order as the 'keys' array).
+			expectedSignatures := []rpm_signature.Signature{
+				// V4 keys
+				{KeyID: keys[0].SigningKeyID, Scheme: "RSA/SHA512"},
+				{KeyID: keys[1].SigningKeyID, Scheme: "RSA/SHA512"},
+				{KeyID: keys[2].SigningKeyID, Scheme: "RSA/SHA512"},
+				{KeyID: keys[3].SigningKeyID, Scheme: "Ed25519/SHA512"},
+				{KeyID: keys[4].SigningKeyID, Scheme: "Ed448/SHA512"},
+				{KeyID: keys[5].SigningKeyID, Scheme: "ECDSA/SHA512"},
+				{KeyID: keys[6].SigningKeyID, Scheme: "ECDSA/SHA512"},
+				{KeyID: keys[7].SigningKeyID, Scheme: "ECDSA/SHA512"},
+				// V6 keys
+				{KeyID: keys[8].SigningKeyID, Scheme: "RSA/SHA512"},
+				{KeyID: keys[9].SigningKeyID, Scheme: "RSA/SHA512"},
+				{KeyID: keys[10].SigningKeyID, Scheme: "RSA/SHA512"},
+				{KeyID: keys[11].SigningKeyID, Scheme: "Ed25519/SHA512"},
+				{KeyID: keys[12].SigningKeyID, Scheme: "Ed448/SHA512"},
+				{KeyID: keys[13].SigningKeyID, Scheme: "ECDSA/SHA512"},
+				{KeyID: keys[14].SigningKeyID, Scheme: "ECDSA/SHA512"},
+				{KeyID: keys[15].SigningKeyID, Scheme: "ECDSA/SHA512"},
+				{KeyID: keys[16].SigningKeyID, Scheme: "ML-DSA-65+Ed25519/SHA512"},
+				{KeyID: keys[17].SigningKeyID, Scheme: "ML-DSA-87+Ed448/SHA512"},
+			}
+
+			Expect(getPkg(sigs, "rpmv4-signed-with-everything")).To(Equal(rpm_signature.Package{
+				NEVRA:      "rpmv4-signed-with-everything-1.0-1.noarch",
+				Signatures: expectedSignatures,
+			}))
+			Expect(getPkg(sigs, "rpmv6-signed-with-everything")).To(Equal(rpm_signature.Package{
+				NEVRA:      "rpmv6-signed-with-everything-1.0-1.noarch",
+				Signatures: expectedSignatures,
+			}))
+		})
+	})
+
+	t.Run("RpmSignaturesNegative", func(t *testing.T) {
+		SetupGomega(t)
+
+		runNegativeTest := func(t *testing.T, contextDir string) rpm_signature.Reason {
+			outputRef := "localhost/test-rpm-signatures-negative:" + GenerateUniqueTag(t)
+
+			buildParams := BuildParams{
+				Context:             contextDir,
+				OutputRef:           outputRef,
+				RPMSignaturesOutput: "/workspace/rpm-signatures.json",
+			}
+
+			container := setupBuildContainerWithCleanup(t, buildParams, nil)
+			Expect(runBuild(container, buildParams)).To(Succeed())
+
+			sigs := parseRPMSignaturesJson(filepath.Join(contextDir, "rpm-signatures.json"))
+			Expect(sigs.Reason).ToNot(BeNil())
+			Expect(sigs.Packages).To(BeNil())
+			return *sigs.Reason
+		}
+
+		t.Run("No RPM db", func(t *testing.T) {
+			SetupGomega(t)
+
+			contextDir := setupTestContext(t)
+			writeContainerfile(contextDir, "FROM scratch")
+
+			reason := runNegativeTest(t, contextDir)
+			Expect(reason.Code).To(Equal(rpm_signature.NoRPMDatabase))
+		})
+
+		t.Run("Corrupted RPM db", func(t *testing.T) {
+			SetupGomega(t)
+
+			contextDir := setupTestContext(t)
+			testutil.WriteFileTree(t, contextDir, map[string]string{"rpmdb.sqlite": "invalid"})
+
+			writeContainerfile(contextDir, `
+FROM scratch
+COPY rpmdb.sqlite /usr/lib/sysimage/rpm/rpmdb.sqlite
+`)
+
+			reason := runNegativeTest(t, contextDir)
+
+			Expect(reason.Code).To(Equal(rpm_signature.CollectionFailed))
+			Expect(reason.Detail).To(
+				ContainSubstring("querying RPM DB: exit status 1; first error line: error: sqlite failure"))
 		})
 	})
 }
