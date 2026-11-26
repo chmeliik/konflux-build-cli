@@ -14,6 +14,7 @@ import (
 	"github.com/containerd/platforms"
 	"github.com/konflux-ci/dockerfile-json/pkg/dockerfile"
 	"github.com/konflux-ci/konflux-build-cli/pkg/cliwrappers"
+	"github.com/konflux-ci/konflux-build-cli/pkg/common/rpm_signature"
 	"github.com/konflux-ci/konflux-build-cli/testutil"
 	"github.com/moby/buildkit/frontend/dockerfile/instructions"
 	. "github.com/onsi/gomega"
@@ -1425,6 +1426,323 @@ func Test_Build_writeContainerfileJson(t *testing.T) {
 
 		g.Expect(err).To(HaveOccurred())
 		g.Expect(err.Error()).To(ContainSubstring("failed to write Containerfile JSON"))
+	})
+}
+
+func Test_Build_findRPMdb(t *testing.T) {
+	// Create the given files (and any parent directories) under a new mount point
+	setupMountPoint := func(t *testing.T, files ...string) string {
+		t.Helper()
+		mountPoint := t.TempDir()
+		for _, file := range files {
+			path := filepath.Join(mountPoint, file)
+			if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, nil, 0644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return mountPoint
+	}
+
+	tests := []struct {
+		name    string
+		files   []string
+		wantDir string // relative to the mount point
+	}{
+		{
+			name:    "should find no DB in an image without RPM files",
+			files:   []string{"etc/hostname"},
+			wantDir: "",
+		},
+		{
+			name:    "should find rpmdb.sqlite in usr/lib/sysimage/rpm",
+			files:   []string{"usr/lib/sysimage/rpm/rpmdb.sqlite"},
+			wantDir: "usr/lib/sysimage/rpm",
+		},
+		{
+			name:    "should find Packages in var/lib/rpm",
+			files:   []string{"var/lib/rpm/Packages"},
+			wantDir: "var/lib/rpm",
+		},
+		{
+			name:    "should find Packages.db in usr/share/rpm",
+			files:   []string{"usr/share/rpm/Packages.db"},
+			wantDir: "usr/share/rpm",
+		},
+		{
+			name:    "should prefer usr/lib/sysimage/rpm over var/lib/rpm",
+			files:   []string{"var/lib/rpm/Packages", "usr/lib/sysimage/rpm/rpmdb.sqlite"},
+			wantDir: "usr/lib/sysimage/rpm",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			mountPoint := setupMountPoint(t, tc.files...)
+
+			dbPath, err := findRPMdb(mountPoint)
+
+			g.Expect(err).ToNot(HaveOccurred())
+			if tc.wantDir == "" {
+				g.Expect(dbPath).To(BeEmpty())
+			} else {
+				g.Expect(dbPath).To(Equal(filepath.Join(mountPoint, tc.wantDir)))
+			}
+		})
+	}
+
+	t.Run("should resolve symlinks", func(t *testing.T) {
+		g := NewWithT(t)
+		mountPoint := setupMountPoint(t, "usr/local/share/rpm/Packages", "var/lib/rpm/.foo")
+
+		src := filepath.Join(mountPoint, "var/lib/rpm/Packages")
+		dest := "../../../usr/local/share/rpm/Packages"
+		g.Expect(os.Symlink(dest, src)).To(Succeed())
+
+		dbPath, err := findRPMdb(mountPoint)
+
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(dbPath).To(Equal(filepath.Join(mountPoint, "usr/local/share/rpm")))
+	})
+
+	t.Run("should return error if RPM db resolves outside the mountpoint", func(t *testing.T) {
+		g := NewWithT(t)
+		mountPoint := setupMountPoint(t, "var/lib/rpm/.foo")
+		otherDir := setupMountPoint(t, "rpmdb.sqlite")
+
+		src := filepath.Join(mountPoint, "var/lib/rpm/Packages")
+		dest := filepath.Join(otherDir, "rpmdb.sqlite")
+		g.Expect(os.Symlink(dest, src)).To(Succeed())
+
+		_, err := findRPMdb(mountPoint)
+
+		g.Expect(err).To(MatchError(ContainSubstring("is outside the mounted filesystem")))
+	})
+
+	t.Run("should ignore a directory named like a DB file", func(t *testing.T) {
+		g := NewWithT(t)
+		mountPoint := t.TempDir()
+		g.Expect(os.MkdirAll(filepath.Join(mountPoint, "var/lib/rpm/Packages"), 0755)).To(Succeed())
+
+		dbPath, err := findRPMdb(mountPoint)
+
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(dbPath).To(BeEmpty())
+	})
+
+	t.Run("should return error if a path cannot be inspected", func(t *testing.T) {
+		g := NewWithT(t)
+		// 'var' is a file, so stat on var/lib/rpm/Packages fails with ENOTDIR
+		mountPoint := setupMountPoint(t, "var")
+
+		_, err := findRPMdb(mountPoint)
+
+		g.Expect(err).To(MatchError(ContainSubstring("not a directory")))
+	})
+}
+
+func Test_Build_collectRPMSignatures(t *testing.T) {
+	// The collected data is either only a reason or only packages
+	expectReasonOnly := func(g Gomega, sigs rpm_signature.RpmSignatures, code rpm_signature.ReasonCode) {
+		g.Expect(sigs.Packages).To(BeEmpty())
+		g.Expect(sigs.Reason).ToNot(BeNil())
+		g.Expect(sigs.Reason.Code).To(Equal(code))
+	}
+	expectPackagesOnly := func(g Gomega, sigs rpm_signature.RpmSignatures) {
+		g.Expect(sigs.Reason).To(BeNil())
+		g.Expect(sigs.Packages).ToNot(BeEmpty())
+	}
+
+	// Build that "mounts" the image at mountPoint and uses rpmCli for queries
+	setupBuild := func(mountPoint string, rpmCli *mockRPMCli) *Build {
+		return &Build{
+			Params: &BuildParams{OutputRef: "localhost/test:v1.0"},
+			CliWrappers: BuildCliWrappers{
+				BuildahCli: &mockBuildahCli{
+					FromFunc:  func(image string) (string, error) { return "container", nil },
+					MountFunc: func(container string) (string, error) { return mountPoint, nil },
+				},
+				RPMCli: rpmCli,
+			},
+		}
+	}
+	setupRPMDB := func(t *testing.T) string {
+		t.Helper()
+		mountPoint := t.TempDir()
+		dbDir := filepath.Join(mountPoint, "var/lib/rpm")
+		if err := os.MkdirAll(dbDir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dbDir, "Packages"), nil, 0644); err != nil {
+			t.Fatal(err)
+		}
+		return mountPoint
+	}
+
+	t.Run("should return error if mounting the built image fails", func(t *testing.T) {
+		g := NewWithT(t)
+		c := setupBuild("", &mockRPMCli{})
+		c.CliWrappers.BuildahCli = &mockBuildahCli{
+			FromFunc: func(image string) (string, error) { return "", errors.New("no such image") },
+		}
+
+		_, err := c.collectRPMSignatures()
+
+		g.Expect(err).To(MatchError(ContainSubstring("mounting built image to collect RPM signatures")))
+	})
+
+	t.Run("should report NO_RPM_DATABASE if the image has no RPM DB", func(t *testing.T) {
+		g := NewWithT(t)
+		c := setupBuild(t.TempDir(), &mockRPMCli{})
+
+		sigs, err := c.collectRPMSignatures()
+
+		g.Expect(err).ToNot(HaveOccurred())
+		expectReasonOnly(g, sigs, rpm_signature.NoRPMDatabase)
+	})
+
+	t.Run("should report COLLECTION_FAILED if looking for the RPM DB fails", func(t *testing.T) {
+		g := NewWithT(t)
+		mountPoint := t.TempDir()
+		// 'var' is a file, so looking for var/lib/rpm/Packages fails with ENOTDIR
+		g.Expect(os.WriteFile(filepath.Join(mountPoint, "var"), nil, 0644)).To(Succeed())
+		c := setupBuild(mountPoint, &mockRPMCli{})
+
+		sigs, err := c.collectRPMSignatures()
+
+		g.Expect(err).ToNot(HaveOccurred())
+		expectReasonOnly(g, sigs, rpm_signature.CollectionFailed)
+		g.Expect(sigs.Reason.Detail).To(ContainSubstring("looking for RPM DB in built image"))
+	})
+
+	t.Run("should report RPM_DATABASE_EMPTY if the RPM DB has no packages", func(t *testing.T) {
+		g := NewWithT(t)
+		c := setupBuild(setupRPMDB(t), &mockRPMCli{
+			QueryFunc: func(cliwrappers.RPMQueryParams) (string, error) { return "", nil },
+		})
+
+		sigs, err := c.collectRPMSignatures()
+
+		g.Expect(err).ToNot(HaveOccurred())
+		expectReasonOnly(g, sigs, rpm_signature.RPMDatabaseEmpty)
+	})
+
+	t.Run("should report RPM_DATABASE_EMPTY if the RPM DB only has gpg-pubkey packages", func(t *testing.T) {
+		g := NewWithT(t)
+		c := setupBuild(setupRPMDB(t), &mockRPMCli{
+			QueryFunc: func(cliwrappers.RPMQueryParams) (string, error) {
+				return "gpg-pubkey-deadbeef-badcoffee\n\n", nil
+			},
+		})
+
+		sigs, err := c.collectRPMSignatures()
+
+		g.Expect(err).ToNot(HaveOccurred())
+		expectReasonOnly(g, sigs, rpm_signature.RPMDatabaseEmpty)
+	})
+
+	t.Run("should report COLLECTION_FAILED but not fail if querying the RPM DB fails", func(t *testing.T) {
+		g := NewWithT(t)
+		c := setupBuild(setupRPMDB(t), &mockRPMCli{
+			QueryFunc: func(cliwrappers.RPMQueryParams) (string, error) {
+				return "", errors.New("error: cannot open Packages database")
+			},
+		})
+
+		sigs, err := c.collectRPMSignatures()
+
+		g.Expect(err).ToNot(HaveOccurred())
+		expectReasonOnly(g, sigs, rpm_signature.CollectionFailed)
+		g.Expect(sigs.Reason.Detail).To(ContainSubstring("cannot open Packages database"))
+	})
+
+	t.Run("should collect packages from the RPM DB found in the image", func(t *testing.T) {
+		g := NewWithT(t)
+		mountPoint := setupRPMDB(t)
+		var queryParams cliwrappers.RPMQueryParams
+		c := setupBuild(mountPoint, &mockRPMCli{
+			QueryFunc: func(params cliwrappers.RPMQueryParams) (string, error) {
+				queryParams = params
+				return "bash-5.2.26-3.fc40.x86_64\n\n", nil
+			},
+		})
+
+		sigs, err := c.collectRPMSignatures()
+
+		g.Expect(err).ToNot(HaveOccurred())
+		expectPackagesOnly(g, sigs)
+		g.Expect(sigs.Packages).To(Equal([]rpm_signature.Package{{
+			NEVRA:      "bash-5.2.26-3.fc40.x86_64",
+			Signatures: []rpm_signature.Signature{{KeyID: "unsigned"}},
+		}}))
+		g.Expect(queryParams.DBPath).To(Equal(filepath.Join(mountPoint, "var/lib/rpm")))
+	})
+}
+
+func Test_Build_writeRPMSignaturesJSON(t *testing.T) {
+	// Build with an image that either has no RPM DB or has one with a single package
+	setupBuild := func(withPackage bool) *Build {
+		mountPoint := t.TempDir()
+		if withPackage {
+			dbDir := filepath.Join(mountPoint, "var/lib/rpm")
+			if err := os.MkdirAll(dbDir, 0755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dbDir, "Packages"), nil, 0644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return &Build{
+			Params: &BuildParams{OutputRef: "localhost/test:v1.0"},
+			CliWrappers: BuildCliWrappers{
+				BuildahCli: &mockBuildahCli{
+					FromFunc:  func(image string) (string, error) { return "container", nil },
+					MountFunc: func(container string) (string, error) { return mountPoint, nil },
+				},
+				RPMCli: &mockRPMCli{
+					QueryFunc: func(cliwrappers.RPMQueryParams) (string, error) {
+						return "bash-5.2.26-3.fc40.x86_64\n\n", nil
+					},
+				},
+			},
+		}
+	}
+
+	tests := []struct {
+		name        string
+		withPackage bool
+		wantKey     string
+	}{
+		{name: "should write only 'reason' if there is no RPM DB", withPackage: false, wantKey: "reason"},
+		{name: "should write only 'packages' if packages were collected", withPackage: true, wantKey: "packages"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			c := setupBuild(tc.withPackage)
+			outputPath := filepath.Join(t.TempDir(), "rpm-signatures.json")
+
+			err := c.writeRPMSignaturesJSON(outputPath)
+
+			g.Expect(err).ToNot(HaveOccurred())
+			content, err := os.ReadFile(outputPath)
+			g.Expect(err).ToNot(HaveOccurred())
+			var parsed map[string]any
+			g.Expect(json.Unmarshal(content, &parsed)).To(Succeed())
+			g.Expect(parsed).To(HaveLen(1))
+			g.Expect(parsed).To(HaveKey(tc.wantKey))
+		})
+	}
+
+	t.Run("should return error when path is not writable", func(t *testing.T) {
+		g := NewWithT(t)
+		c := setupBuild(false)
+
+		err := c.writeRPMSignaturesJSON("/nonexistent/directory/rpm-signatures.json")
+
+		g.Expect(err).To(MatchError(ContainSubstring("failed to write RPM signatures")))
 	})
 }
 
