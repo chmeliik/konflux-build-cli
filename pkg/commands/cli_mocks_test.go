@@ -237,3 +237,16 @@ func (m *mockOrasCli) Push(args *cliwrappers.OrasPushArgs) (string, string, erro
 	}
 	return "", "", nil
 }
+
+var _ cliwrappers.RPMCliInterface = &mockRPMCli{}
+
+type mockRPMCli struct {
+	QueryFunc func(params cliwrappers.RPMQueryParams) (string, error)
+}
+
+func (m *mockRPMCli) Query(params cliwrappers.RPMQueryParams) (string, error) {
+	if m.QueryFunc != nil {
+		return m.QueryFunc(params)
+	}
+	return "", nil
+}
