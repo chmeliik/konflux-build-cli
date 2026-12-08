@@ -124,6 +124,44 @@ func CheckManifestExistence(registry ImageRegistry, imageName, tagOrDigest strin
 	}
 }
 
+// List the tags of the given repository, empty when it does not exist.
+func ListImageTags(registry ImageRegistry, imageName string) ([]string, error) {
+	imageName = stripRegistryDomain(imageName)
+
+	url := fmt.Sprintf("https://%s/v2/%s/tags/list", registry.GetRegistryDomain(), imageName)
+	req, err := http.NewRequest("GET", url, nil)
+	if err != nil {
+		return nil, err
+	}
+
+	resp, err := registry.DoRequest(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode == http.StatusNotFound {
+		return nil, nil
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("unexpected response code (expected 200 or 404): %d", resp.StatusCode)
+	}
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, err
+	}
+
+	var tagList struct {
+		Tags []string `json:"tags"`
+	}
+	if err := json.Unmarshal(body, &tagList); err != nil {
+		return nil, err
+	}
+
+	return tagList.Tags, nil
+}
+
 // Get the raw image manifest by sending a GET request
 // to the registry's manifest endpoint.
 func GetImageManifest(registry ImageRegistry, imageName, tag string) ([]byte, error) {
