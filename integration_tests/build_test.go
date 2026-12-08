@@ -5717,6 +5717,60 @@ RUN rpm -i --nodigest /tmp/rpms/*.rpm
 		})
 	})
 
+	t.Run("RpmSignaturesSupportMatrix", func(t *testing.T) {
+		SetupGomega(t)
+
+		// Test that we support the RPM db and signature formats in the big RPM-based distros
+		ubi8 := "registry.access.redhat.com/ubi8/ubi-micro:8.10@sha256:6f053bcd6116b39785de592bad0e0a49ddc84301e450546ccec5bcb78fff2b24"
+		ubi9 := "registry.access.redhat.com/ubi9/ubi-micro:9.9@sha256:dbd325b96bcd432dd42816d31412bdf1dc0fb973b79ed310344bc23c76c068db"
+		ubi10 := "registry.access.redhat.com/ubi10/ubi-micro:10.1@sha256:2946fa1b951addbcd548ef59193dc0af9b3e9fedb0287b4ddb6e697b06581622"
+		opensuse := "registry.suse.com/bci/bci-micro:16.1@sha256:19585a0ead0982c591cc7d2e65f221789a9df59b00773f927e49c1475f9d5537"
+
+		for _, tc := range []struct {
+			name           string
+			baseImage      string
+			expectedDBpath string
+		}{
+			{"RHEL 8 Berkeley DB", ubi8, "/var/lib/rpm/Packages"},
+			{"RHEL 9 SQLite", ubi9, "/var/lib/rpm/rpmdb.sqlite"},
+			{"RHEL 10 SQLite", ubi10, "/usr/lib/sysimage/rpm/rpmdb.sqlite"},
+			{"SUSE NDB", opensuse, "/usr/lib/sysimage/rpm/Packages.db"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				SetupGomega(t)
+
+				contextDir := setupTestContext(t)
+				writeContainerfile(contextDir, "FROM "+tc.baseImage)
+
+				outputRef := "localhost/test-rpm-signatures-support-matrix:" + GenerateUniqueTag(t)
+
+				buildParams := BuildParams{
+					Context:             contextDir,
+					OutputRef:           outputRef,
+					RPMSignaturesOutput: "/workspace/rpm-signatures.json",
+				}
+
+				container := setupBuildContainerWithCleanup(t, buildParams, nil)
+				Expect(runBuild(container, buildParams)).To(Succeed())
+
+				Expect(fileExistsInOutputImage(container, outputRef, tc.expectedDBpath)).To(BeTrue(),
+					fmt.Sprintf("Expected %s to have the RPM db at %s", tc.baseImage, tc.expectedDBpath))
+
+				sigs := parseRPMSignaturesJson(filepath.Join(contextDir, "rpm-signatures.json"))
+				Expect(sigs.Reason).To(BeNil())
+				Expect(sigs.Packages).ToNot(BeEmpty())
+				expectValidRpmSignaturesStructure(sigs)
+
+				for _, pkg := range sigs.Packages {
+					for _, sig := range pkg.Signatures {
+						Expect(sig.KeyID).ToNot(Equal("unsigned"),
+							fmt.Sprintf("expected no unsigned packages, but %s is unsigned", pkg.NEVRA))
+					}
+				}
+			})
+		}
+	})
+
 	t.Run("RpmSignaturesNegative", func(t *testing.T) {
 		SetupGomega(t)
 
