@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+## 1.1.1 - 2026-12-09
+
+### Changed
+
+- Base image updated to task-runner 4.1.0.
+
 ## 1.1.0 - 2026-12-08
 
 ### Added
