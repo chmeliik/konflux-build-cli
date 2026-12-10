@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+### Added
+
+- build: new `--rpm-signatures-output` flag. Use this to write a JSON file listing
+  the RPMs in the built image and their signatures to the specified path.
+  [ADR 72] defines the file format.
+
+[ADR 72]: https://github.com/konflux-ci/architecture/blob/main/ADR/0072-rpm-signature-policy-via-conforma-on-the-image-sbom.md
+
 ## 1.1.1 - 2026-12-09
 
 ### Changed

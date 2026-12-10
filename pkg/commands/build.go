@@ -28,6 +28,7 @@ import (
 	cliWrappers "github.com/konflux-ci/konflux-build-cli/pkg/cliwrappers"
 	"github.com/konflux-ci/konflux-build-cli/pkg/common"
 	dfeditor "github.com/konflux-ci/konflux-build-cli/pkg/common/containerfile_editor"
+	"github.com/konflux-ci/konflux-build-cli/pkg/common/rpm_signature"
 	"github.com/opencontainers/go-digest"
 	"github.com/package-url/packageurl-go"
 	sloglogrus "github.com/samber/slog-logrus/v2"
@@ -510,6 +511,13 @@ var BuildParamsConfig = map[string]common.Parameter{
 		DefaultValue: "spdx",
 		Usage:        "SBOM output format (spdx or cyclonedx).",
 	},
+	"rpm-signatures-output": {
+		Name:         "rpm-signatures-output",
+		EnvVarName:   "KBC_BUILD_RPM_SIGNATURES_OUTPUT",
+		TypeKind:     reflect.String,
+		DefaultValue: "",
+		Usage:        "File path where to write a JSON file describing the signatures of the RPMs installed in the built image.",
+	},
 }
 
 type BuildParams struct {
@@ -577,6 +585,7 @@ type BuildParams struct {
 	SyftImageOutput            string   `paramName:"syft-image-output"`
 	SyftSelectCatalogers       string   `paramName:"syft-select-catalogers"`
 	SBOMFormat                 string   `paramName:"sbom-format"`
+	RPMSignaturesOutput        string   `paramName:"rpm-signatures-output"`
 	ExtraArgs                  []string // Additional arguments to pass to buildah build
 }
 
@@ -587,6 +596,7 @@ type BuildCliWrappers struct {
 	SelfInUserNamespace cliWrappers.WrapperCmd
 	SubscriptionManager cliWrappers.SubscriptionManagerCliInterface
 	SyftCli             cliWrappers.SyftCliInterface
+	RPMCli              cliWrappers.RPMCliInterface
 }
 
 type BuildResults struct {
@@ -635,6 +645,12 @@ type Build struct {
 	hostRHSMcaCerts   string
 
 	storageClient capoStorageClient.Client
+
+	// The name of the working container created from the built image,
+	// and the path to its mounted filesystem.
+	// Only the container needs cleaning up, removing the container removes the mountpoint.
+	builtImageContainer  string
+	builtImageMountPoint string
 }
 
 func NewBuild(cmd *cobra.Command, extraArgs []string) (*Build, error) {
@@ -690,6 +706,11 @@ func (c *Build) cleanup() {
 	if c.registeredWithRHSM {
 		c.CliWrappers.SubscriptionManager.Unregister()
 	}
+	if c.builtImageContainer != "" {
+		if err := c.CliWrappers.BuildahCli.Rm(c.builtImageContainer); err != nil {
+			l.Logger.Warnf("Failed to clean up container %q: %s", c.builtImageContainer, err)
+		}
+	}
 }
 
 func (c *Build) initCliWrappers() error {
@@ -725,6 +746,14 @@ func (c *Build) initCliWrappers() error {
 			return fmt.Errorf("syft is required for --syft-source-output or --syft-image-output: %w", err)
 		}
 		c.CliWrappers.SyftCli = syftCli
+	}
+
+	if c.Params.RPMSignaturesOutput != "" {
+		rpmCli, err := cliWrappers.NewRPMCli(executor)
+		if err != nil {
+			return fmt.Errorf("rpm CLI is required for --rpm-signatures-output: %w", err)
+		}
+		c.CliWrappers.RPMCli = rpmCli
 	}
 
 	return nil
@@ -786,6 +815,26 @@ func (c *Build) copyToTempWorkdir(filePath string) (copyPath string, err error) 
 
 	err = outfile.Close()
 	return outfile.Name(), err
+}
+
+func (c *Build) mountBuiltImage() (string, error) {
+	if c.builtImageContainer == "" {
+		container, err := c.CliWrappers.BuildahCli.From(c.Params.OutputRef)
+		if err != nil {
+			return "", fmt.Errorf("buildah from: %w", err)
+		}
+		c.builtImageContainer = container
+	}
+
+	if c.builtImageMountPoint == "" {
+		mountPoint, err := c.CliWrappers.BuildahCli.Mount(c.builtImageContainer)
+		if err != nil {
+			return "", fmt.Errorf("buildah mount: %w", err)
+		}
+		c.builtImageMountPoint = mountPoint
+	}
+
+	return c.builtImageMountPoint, nil
 }
 
 // Run re-execs the command inside a user namespace if not already in one,
@@ -919,6 +968,11 @@ func (c *Build) run() error {
 	}
 	if c.Params.ResolvedBaseImagesOutput != "" {
 		if err := c.writeResolvedBaseImages(pulledImages, c.Params.ResolvedBaseImagesOutput); err != nil {
+			return err
+		}
+	}
+	if c.Params.RPMSignaturesOutput != "" {
+		if err := c.writeRPMSignaturesJSON(c.Params.RPMSignaturesOutput); err != nil {
 			return err
 		}
 	}
@@ -2885,19 +2939,9 @@ func (c *Build) runSyftScans() (err error) {
 			return fmt.Errorf("getting absolute syft-image-output path: %w", err)
 		}
 
-		l.Logger.Info("Mounting built image filesystem for syft scan...")
-		container, err := c.CliWrappers.BuildahCli.From(c.Params.OutputRef)
+		mountPoint, err := c.mountBuiltImage()
 		if err != nil {
-			return fmt.Errorf("buildah from: %w", err)
-		}
-		defer func() {
-			if rmErr := c.CliWrappers.BuildahCli.Rm(container); rmErr != nil {
-				l.Logger.Warnf("Failed to clean up working container %q after syft scan: %s", container, rmErr)
-			}
-		}()
-		mountPoint, err := c.CliWrappers.BuildahCli.Mount(container)
-		if err != nil {
-			return fmt.Errorf("buildah mount: %w", err)
+			return fmt.Errorf("mounting built image for syft scan: %w", err)
 		}
 
 		l.Logger.Info("Running syft scan on built image filesystem...")
@@ -3311,6 +3355,26 @@ func (c *Build) writeResolvedBaseImages(pulledImages []BaseImage, outputPath str
 	return nil
 }
 
+func (c *Build) writeRPMSignaturesJSON(outputPath string) error {
+	l.Logger.Infof("Writing RPM signatures to: %s", outputPath)
+
+	rpmSignatures, err := c.collectRPMSignatures()
+	if err != nil {
+		return fmt.Errorf("collecting RPM signatures: %w", err)
+	}
+
+	jsonData, err := json.MarshalIndent(rpmSignatures, "", "  ")
+	if err != nil {
+		return fmt.Errorf("failed to marshal RPM signature data to JSON: %w", err)
+	}
+
+	if err := os.WriteFile(outputPath, jsonData, 0644); err != nil {
+		return fmt.Errorf("failed to write RPM signatures: %w", err)
+	}
+	l.Logger.Infof("RPM signatures written successfully")
+	return nil
+}
+
 // scanBuilderContent uses capo (https://github.com/konflux-ci/capo) to identify
 // content copied from builder stages to the final image in multi-stage builds.
 // The output is consumed by mobster (in a separate Tekton step) for Contextual
@@ -3479,4 +3543,92 @@ func (c *Build) resolveBaseImages(pulledImages []BaseImage) ([]BaseImage, error)
 	}
 
 	return resolvedImages, nil
+}
+
+func (c *Build) collectRPMSignatures() (rpm_signature.RpmSignatures, error) {
+	mountPoint, err := c.mountBuiltImage()
+	if err != nil {
+		return rpm_signature.RpmSignatures{}, fmt.Errorf("mounting built image to collect RPM signatures: %w", err)
+	}
+
+	withReason := func(code rpm_signature.ReasonCode, detail string) rpm_signature.RpmSignatures {
+		switch code {
+		case rpm_signature.NoRPMDatabase:
+			// Not having an RPM db is normal
+			l.Logger.Debug("Collecting RPM signatures: built image seems to have no RPM database")
+		case rpm_signature.RPMDatabaseEmpty:
+			// Having an *empty* one is quite strange, on the other hand
+			l.Logger.Warn("Collecting RPM signatures: built image has an empty RPM database")
+		case rpm_signature.CollectionFailed:
+			l.Logger.Warnf("Collecting RPM signatures: %s", detail)
+		}
+		return rpm_signature.RpmSignatures{
+			Reason: &rpm_signature.Reason{
+				Code:   code,
+				Detail: detail,
+			},
+		}
+	}
+
+	dbPath, err := findRPMdb(mountPoint)
+	if err != nil {
+		detail := fmt.Sprintf("looking for RPM DB in built image: %s", err)
+		return withReason(rpm_signature.CollectionFailed, detail), nil
+	}
+
+	if dbPath == "" {
+		return withReason(rpm_signature.NoRPMDatabase, ""), nil
+	}
+
+	collector := rpm_signature.NewCollector(c.CliWrappers.RPMCli)
+	packages, err := collector.Collect(dbPath)
+	if err != nil {
+		return withReason(rpm_signature.CollectionFailed, err.Error()), nil
+	}
+
+	if len(packages) == 0 {
+		return withReason(rpm_signature.RPMDatabaseEmpty, ""), nil
+	}
+
+	return rpm_signature.RpmSignatures{Packages: packages}, nil
+}
+
+func findRPMdb(mountPoint string) (string, error) {
+	// https://github.com/konflux-ci/architecture/blob/567928bf3520822d8e50dc39e7f19cd00cbb2140/ADR/0072-rpm-signature-policy-via-conforma-on-the-image-sbom.md#locate-the-database-directory
+	rpmDBPaths := []string{"usr/lib/sysimage/rpm", "var/lib/rpm", "usr/share/rpm"}
+	rpmDBFilenames := []string{"rpmdb.sqlite", "Packages", "Packages.db"}
+
+	resolvedMountPoint, err := common.ResolvePath(mountPoint)
+	if err != nil {
+		return "", fmt.Errorf("resolving built image mount path: %w", err)
+	}
+
+	for _, dirpath := range rpmDBPaths {
+		for _, filename := range rpmDBFilenames {
+			dbDir := filepath.Join(mountPoint, dirpath)
+			dbFile := filepath.Join(dbDir, filename)
+
+			if stat, err := os.Stat(dbFile); err != nil {
+				if os.IsNotExist(err) {
+					continue
+				} else {
+					return "", err
+				}
+			} else if !stat.Mode().IsRegular() {
+				continue
+			}
+
+			resolvedDB, err := common.ResolvePath(dbFile)
+			if err != nil {
+				return "", fmt.Errorf("resolving RPM db file path: %w", err)
+			}
+			if !resolvedDB.IsRelativeTo(resolvedMountPoint) {
+				return "", fmt.Errorf("RPM db path resolves to %s, which is outside the mounted filesystem", resolvedDB)
+			}
+
+			return filepath.Dir(string(resolvedDB)), nil
+		}
+	}
+
+	return "", nil
 }
